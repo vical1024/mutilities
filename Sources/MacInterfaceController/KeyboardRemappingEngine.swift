@@ -16,6 +16,7 @@ final class KeyboardRemappingEngine {
     /// With the Ctrl/Cmd swap on, the key a Windows user calls Ctrl reaches the tap as Command.
     private var windowsCtrlIsCommand = false
     private var manualAccessibilityPIDs: Set<pid_t> = []
+    private var activationObserver: NSObjectProtocol?
     private var finderFeatures = Set(FinderFeature.allCases)
     private var windowSwitcherEnabled = false
     private var finderCut = FinderCutState()
@@ -122,6 +123,16 @@ final class KeyboardRemappingEngine {
         eventTap = tap
         runLoopSource = source
         isActive = true
+        if windowsEditorMode {
+            // Turn the accessibility tree on as soon as an app comes forward, so the first Home/End already sees the focus.
+            activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+            ) { [weak self] note in
+                guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+                self?.enableAccessibilityTree(of: app)
+            }
+            if let front = NSWorkspace.shared.frontmostApplication { enableAccessibilityTree(of: front) }
+        }
         return nil
     }
 
@@ -138,6 +149,8 @@ final class KeyboardRemappingEngine {
         consumedKeys.removeAll()
         heldCloseKey = nil
         windowSwitcher.cancel()
+        if let activationObserver { NSWorkspace.shared.notificationCenter.removeObserver(activationObserver) }
+        activationObserver = nil
         isActive = false
     }
 
@@ -428,6 +441,9 @@ final class KeyboardRemappingEngine {
 
         let target: (Int, CGEventFlags)?
         switch (keyCode, base) {
+        // Chromium ignores Cmd+Shift+Left/Right in web text fields, so select to the paragraph edge with Option+Shift+Up/Down.
+        case (kVK_Home, []) where shift && Self.frontmostIsChromium(): target = (kVK_UpArrow, [.maskAlternate])
+        case (kVK_End, []) where shift && Self.frontmostIsChromium(): target = (kVK_DownArrow, [.maskAlternate])
         case (kVK_Home, []): target = (kVK_LeftArrow, [.maskCommand])
         case (kVK_End, []): target = (kVK_RightArrow, [.maskCommand])
         case (kVK_Home, ctrl): target = (kVK_UpArrow, [.maskCommand])
@@ -439,10 +455,32 @@ final class KeyboardRemappingEngine {
         return true
     }
 
-    /// Chromium and Electron only publish their accessibility tree after a client asks for it.
+    private static func frontmostIsChromium() -> Bool {
+        guard let id = NSWorkspace.shared.frontmostApplication?.bundleIdentifier else { return false }
+        return id.hasPrefix("com.google.Chrome") || id.hasPrefix("com.brave.Browser") || id == "com.microsoft.edgemac"
+            || id == "company.thebrowser.Browser" || id.hasPrefix("org.chromium.Chromium")
+    }
+
+    /// Chromium and Electron only publish their accessibility tree after a client asks for it:
+    /// Electron answers AXManualAccessibility, Chrome answers AXEnhancedUserInterface.
+    /// Returns true when this call was the first one for the process.
+    @discardableResult
+    private func enableAccessibilityTree(of app: NSRunningApplication) -> Bool {
+        guard manualAccessibilityPIDs.insert(app.processIdentifier).inserted else { return false }
+        let element = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetAttributeValue(element, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        AXUIElementSetAttributeValue(element, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+        return true
+    }
+
     private func focusedElementIsTextInput() -> Bool {
-        if let app = NSWorkspace.shared.frontmostApplication, manualAccessibilityPIDs.insert(app.processIdentifier).inserted {
-            AXUIElementSetAttributeValue(AXUIElementCreateApplication(app.processIdentifier), "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        let freshlyEnabled = NSWorkspace.shared.frontmostApplication.map(enableAccessibilityTree(of:)) ?? false
+        if freshlyEnabled, focusedElement() == nil {
+            // The tree is built asynchronously; give Chrome a moment before treating the focus as unknown.
+            for _ in 0..<4 {
+                Thread.sleep(forTimeInterval: 0.03)
+                if focusedElement() != nil { break }
+            }
         }
         return finderHasFocusedTextInput()
     }
@@ -531,7 +569,16 @@ final class KeyboardRemappingEngine {
         event.setIntegerValueField(.keyboardEventKeycode, value: Int64(keyCode))
         let deviceModifiers = UInt64(NX_DEVICELCTLKEYMASK | NX_DEVICERCTLKEYMASK | NX_DEVICELCMDKEYMASK | NX_DEVICERCMDKEYMASK
             | NX_DEVICELSHIFTKEYMASK | NX_DEVICERSHIFTKEYMASK | NX_DEVICELALTKEYMASK | NX_DEVICERALTKEYMASK)
+        let originalDevice = event.flags.rawValue & deviceModifiers
         let unrelated = event.flags.subtracting([.maskCommand, .maskControl, .maskAlternate, .maskShift])
-        event.flags = CGEventFlags(rawValue: unrelated.rawValue & ~deviceModifiers).union(modifiers)
+        // Keep the left/right device bits of modifiers that stay held (Shift was pressed physically and Chrome tracks it),
+        // and add the device bit for modifiers the rewrite introduces, so both agree with the device-independent flags.
+        var device: UInt64 = 0
+        if modifiers.contains(.maskShift) { device |= originalDevice & UInt64(NX_DEVICELSHIFTKEYMASK | NX_DEVICERSHIFTKEYMASK) }
+        if modifiers.contains(.maskShift), device == 0 { device |= UInt64(NX_DEVICELSHIFTKEYMASK) }
+        if modifiers.contains(.maskCommand) { device |= UInt64(NX_DEVICELCMDKEYMASK) }
+        if modifiers.contains(.maskControl) { device |= UInt64(NX_DEVICELCTLKEYMASK) }
+        if modifiers.contains(.maskAlternate) { device |= UInt64(NX_DEVICELALTKEYMASK) }
+        event.flags = CGEventFlags(rawValue: (unrelated.rawValue & ~deviceModifiers) | device).union(modifiers)
     }
 }
